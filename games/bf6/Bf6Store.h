@@ -15,6 +15,7 @@
 #include "games/bf6/Bf6Names.h"
 
 #include <QHash>
+#include <QPair>
 #include <QString>
 #include <QVector>
 #include <atomic>
@@ -42,7 +43,7 @@ public:
     // Models (every MeshSet), Textures, and the §33 showpiece Characters (character meshes grouped by
     // the authored character/variation path). The flat "file" kind (all 161k resources) is built for
     // raw export/Bulk but not shown as a tab (the core list isn't virtualised for that count yet).
-    QVector<QString> kinds() const override { return { QStringLiteral("model"), QStringLiteral("texture"), QStringLiteral("character"), QStringLiteral("weapon"), QStringLiteral("vehicle") }; }
+    QVector<QString> kinds() const override { return { QStringLiteral("model"), QStringLiteral("texture"), QStringLiteral("character"), QStringLiteral("weapon"), QStringLiteral("vehicle"), QStringLiteral("file") }; }
     int      rowCount(const QString& kind) const override;
     core::AssetRow row(const QString& kind, int i) const override;
     QString  searchBlob(const core::AssetId& id) const override;
@@ -58,6 +59,41 @@ public:
     QVector<core::Material> resolveMaterials(const core::AssetId& id, const core::Geometry& geo,
                                              bool decodeImages) override;
     QImage loadTexture(const core::AssetId& id, core::TextureInfo* info, QString* error) override;
+
+    // Diagnostic (scrub): per cooked region, whether its base(_cs) / normal / _cm texture RESOLVES —
+    // the exact lookup resolveMaterials uses, minus the decode. Drives the --bf6-char-coverage sweep
+    // that finds characters with untextured or mis-keyed regions. `geo` must be the loaded geometry of `id`.
+    struct RegionCoverage { QString region; bool base = false, normal = false, cm = false; };
+    QVector<RegionCoverage> regionCoverage(const core::AssetId& id, const core::Geometry& geo) const;
+    // Diagnostic: the distinct base-texture region tails available for an id (the "X" in "_X_cs" under a
+    // character set key, or "t_X_cs" for hardware), sorted. `keyOut` ← the resolved set key. So a MISS can
+    // be read against what the set actually offers (is "gloves" absent because it shares "hands"?).
+    QStringList charBaseRegions(const core::AssetId& id, QString* keyOut = nullptr) const;
+    // Diagnostic: the operator's distinct face-skin VARIANTS (the "NNN" in t_<op>_face_<NNN>_cs, under the
+    // operator's SEPARATE /face/ tree), sorted. 0 = operator has no face-skin asset; 1 = the "face" slice
+    // resolves unambiguously; >1 = ambiguous (no authored default exists, so the slice fails closed). Lets
+    // the coverage scrub report WHY a "face" region did or didn't resolve.
+    QStringList faceSkinVariants(const core::AssetId& id) const;
+    // The operator's head/face meshes to merge onto an assembled character (head base, eyes+teeth,
+    // eyelashes, and single-option hair). These live in the operator's SEPARATE /face/ tree, keyed by the
+    // operator char id from `key`. Returned ONLY when the operator ships exactly ONE face-skin variant
+    // (so its head skin is determined, matching faceSkinTexture's no-guess rule); a multi-variant operator
+    // returns empty and stays headless rather than gain an unskinnable head. Each hair component is included
+    // only when it ships a single variant. The eyemeniscus (a transparent overlay) is excluded.
+    QStringList faceTreeMeshes(const QString& key) const;
+    // Diagnostic: load another superbundle (relative to the data dir, e.g. "Win32/globals.toc") into a
+    // SCRATCH toc and return its resource-type histogram, WITHOUT touching the live index — for probing
+    // which bundles hold a given format (e.g. animation clips: CompressedClipData / FbAclCompressedClipData).
+    QMap<QString, int> probeTocTypes(const QString& relTocPath, int* total = nullptr,
+                                     const QString& sampleType = QString(), QStringList* sampleNames = nullptr,
+                                     const QString& nameContains = QString(), QStringList* nameMatches = nullptr) const;
+    // Diagnostic: sample resource names of a given type (resolved name like "MeshSet" or an 8-hex fallback
+    // like "1FC2A95B") across the LOADED superbundles — to see what an unidentified type actually holds.
+    QStringList sampleByType(const QString& typeLabel, int max) const;
+    // Diagnostic: load a NOT-loaded superbundle into a scratch toc and write the DECOMPRESSED bytes of up to
+    // `max` resources whose name contains `nameSubstr` into `outDir` (one file each, '@' for '/'). For
+    // dissecting content in bundles the browser doesn't load (e.g. AnimationClip EBX in the MP level tocs).
+    int extractFromToc(const QString& relTocPath, const QString& nameSubstr, const QString& outDir, int max) const;
 
     // loadTexture caps its decoded mip at 512px so the 31k-texture grid and model thumbnails stay
     // responsive. An EXPORT wants the full top mip (BF6 character maps are 2K), so the export entry
@@ -122,6 +158,23 @@ public:
 
 private:
     const bf6::Resource* resAt(const core::AssetId& id) const;
+    // Texture resolution shared by resolveMaterials and the regionCoverage diagnostic (one source of
+    // truth — no drift between what renders and what the scrub reports). buildMaterialContext derives
+    // the lookup context for an id (a character set key, or a hardware mesh's own texture folder plus
+    // the t_ maps in it); resolveRegionTexture finds the texture for one cooked region in that context
+    // (folding artist-named slot variants to the clean set region via charRegionCandidates).
+    void buildMaterialContext(const core::AssetId& id, QString& key, QString& hwTexDir,
+                              QVector<QPair<QString, int>>& hwTex) const;
+    core::AssetId resolveRegionTexture(const QString& key, const QString& hwTexDir,
+                                       const QVector<QPair<QString, int>>& hwTex,
+                                       const QString& region, const QStringList& suffixes) const;
+    // A character set mesh (a helmet/mask opening) can carry an exposed-skin "face" material. Its skin is
+    // NOT in the set — it is the operator's SEPARATE /face/ asset, t_<op>_face_<NNN>_<cs|nx>, keyed by the
+    // operator char id derived from `key`. No authored binding selects a default variant, so resolve ONLY
+    // when the operator ships exactly ONE variant (fully determined); >1 fails closed (no guess). `key` is
+    // the set key (cha####name_set_###); `variantCountOut` ← the operator's distinct variant count.
+    core::AssetId faceSkinTexture(const QString& key, const QStringList& suffixes,
+                                  int* variantCountOut = nullptr) const;
     // Merge every cosmetic part of char+set `key` (the full assembled character) into `geo`, on the
     // shared rig (joint indices line up across parts). Materials are resolved separately by the key.
     bool assembleCharacter(const QString& key, core::Geometry& geo, QString* error);

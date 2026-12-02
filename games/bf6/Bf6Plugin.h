@@ -20,7 +20,7 @@ public:
     ~Bf6Plugin() override;
 
     QString productName() const override { return QStringLiteral("BF6AssetBrowser"); }
-    QString version() const override { return QStringLiteral("0.2.0"); }
+    QString version() const override { return QStringLiteral("0.3.0"); }
     core::IGameStore* store() override { return &m_store; }
 
     QVector<core::TabSpec>      tabs() override;
@@ -105,9 +105,17 @@ private:
     QString           m_listSubstr;      // --bf6-list (print mesh names matching)
     QString           m_dumpResSubstr;   // --bf6-dump-res (dump EBX/RES bytes + manifest for matching resources)
     bool              m_ebxIndex = false;   // --bf6-ebx-index (write FileGUID->name for every EBX to <out>/ebx_index.tsv)
+    bool              m_dumpTypes = false;  // --bf6-types (print the resource-type histogram across all loaded superbundles)
+    QString           m_probeToc;           // --bf6-probe-toc <relpath> (histogram a NOT-loaded toc, e.g. globals/a level)
+    QString           m_sampleType;         // --bf6-sample-type <type> (list sample resource names of a type)
+    QString           m_probeGrep;          // --bf6-probe-grep <substr> (with --bf6-probe-toc: list names containing substr)
+    QString           m_extractToc;         // --bf6-extract-from-toc <relToc> (with --bf6-extract-grep: dump matched bytes)
+    QString           m_extractGrep;        // --bf6-extract-grep <substr>
+    int               m_extractMax = 10;    // --bf6-extract-max <n> (files written; _manifest.txt lists every match)
     bool              m_listChars = false;  // --bf6-chars (print the Character funnel)
     bool              m_listWeapons = false; // --bf6-weapons (print the Weapons funnel + sample rows)
     bool              m_listVehicles = false; // --bf6-vehicles (print the Vehicles funnel + sample rows)
+    bool              m_charCoverage = false; // --bf6-char-coverage (per-region texture coverage scrub over every full character)
     QString           m_exportGlbSubstr; // --bf6-export-glb (self-contained glTF)
     QString           m_sheetSubstr;     // --bf6-sheet (batch: default body glb per codename)
     QString           m_exportCharSubstr; // --bf6-export-char (full assembled character glb)
@@ -116,6 +124,13 @@ private:
     int               m_exportTexCap = 0;    // --bf6-texcap <px> (0 = native/4K; caps export texture side)
     QString           m_exportBlendSubstr;   // --bf6-blend (assemble char -> ready .blend for Blender)
     QString           m_blenderExe;          // --bf6-blender <exe> (override; else auto-detect)
+    QString           m_animGlbClip;         // --bf6-anim-glb <clip.4088BF7E> (PROVISIONAL binding)
+    QString           m_animGlbMesh;         // --bf6-anim-mesh <substr> (rig/body mesh; default a soldier body)
+    double            m_animGlbFps = 30.0;   // --bf6-anim-fps
+    QString           m_animGlbMap;          // --bf6-anim-map <file> (DOF->joint index per line; -1 skip) — RE test
+    QString           m_animQPerm;           // --bf6-anim-qperm "a,b,c,d" (quat component reorder, default 0,1,2,3)
+    QString           m_animQSign;           // --bf6-anim-qsign "a,b,c,d" (quat component signs, default 1,1,1,1)
+    QString           m_animRetarget;        // --bf6-anim-retarget (additive: restQ * rest^-1 * decoded; rest=frame0)
 };
 
 }  // namespace bf6game

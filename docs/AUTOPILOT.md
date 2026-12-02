@@ -1,5 +1,7 @@
 # AssetBrowser — Autopilot progress
 
+> **Update 2026-11-03.** The core-parity work below paused at increment 13 (2026-10-26); since then the BF6 plugin was built and the owner switched to redesigning the shared UI. The design now lives in [`docs/ui/`](ui/UI_SPEC.md) (spec + the interactive mockup). Verified remaining gaps are summarised in [`MODELSTAB_GAP.md`](MODELSTAB_GAP.md): D4 still hosts only Textures / Models / Bulk (no Wardrobe / Stable / Catalogue, no D4 viewport look), and the core has no Outliner, Looks, material-channel panel, group-by, drag-out or crash-learning yet. Treat the sections below as history, not current status.
+
 Handed off **2026-10-26**: take the monorepo to **1:1 parity** for every existing tool (D4, FOX, POE2, DR) with its original, and leave the **core as a ready-made template** for future tools. Owner checking in from phone periodically.
 
 This file is the single live status. I update it at every milestone. (Mockup of the shell is a separate artifact; this is the real work.)

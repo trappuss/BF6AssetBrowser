@@ -53,6 +53,7 @@ qt_add_executable(BF6AssetBrowser WIN32
     Bf6Store.h   Bf6Store.cpp
     Bf6Plugin.h  Bf6Plugin.cpp
     Bf6Names.h   Bf6Names.cpp
+    Bf6Anim.h    Bf6Anim.cpp
     BcdecImpl.cpp
     bf6.qrc
 )

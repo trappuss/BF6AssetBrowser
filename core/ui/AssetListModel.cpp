@@ -4,6 +4,7 @@
 
 #include <QColor>
 #include <QLocale>
+#include <QSet>
 #include <algorithm>
 
 namespace core {
@@ -167,12 +168,23 @@ void AssetListModel::rebuild()
 
 QHash<QString, int> AssetListModel::facetCounts() const
 {
+    // Count by what each row HAS (its authored tags + flags), NOT by testing every funnel entry against
+    // every row through facetHit — whose hasTag fallback re-derives a row's facets per (row, entry) and is
+    // O(rows × entries × derive). On a large flat kind (the ~469k "file" list) that was ~22M re-derivations
+    // and stalled the tab. Funnel entries are authored tags, so tallying the tags each row carries is
+    // equivalent and O(rows × tags). Restrict to ids the funnel defines so unrelated tags don't bloat the map.
+    QSet<QString> wanted;
+    for (const TagGroup& g : m_groups)
+        for (const TagGroup::Entry& e : g.entries) wanted.insert(e.id);
     QHash<QString, int> counts;
+    counts.reserve(wanted.size());
     for (int i : m_queryRows) {
         const AssetRow& r = m_base[i];
-        for (const TagGroup& g : m_groups)
-            for (const TagGroup::Entry& e : g.entries)
-                if (facetHit(r, e.id)) ++counts[e.id];
+        for (const QString& t : r.tags) if (wanted.contains(t)) ++counts[t];
+        for (const FlagFacet& ff : kFlagFacets) {
+            const QString id = QLatin1String(ff.id);
+            if (r.has(ff.flag) && wanted.contains(id)) ++counts[id];
+        }
     }
     return counts;
 }

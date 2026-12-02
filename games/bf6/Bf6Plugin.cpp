@@ -1,4 +1,5 @@
 #include "games/bf6/Bf6Plugin.h"
+#include "games/bf6/Bf6Anim.h"
 
 #include "core/app/AppShell.h"
 #include "core/export/BlenderExport.h"
@@ -10,6 +11,8 @@
 #include "core/tabs/TexturesTab.h"
 #include "core/types/ExportOptions.h"
 #include "core/types/Skeleton.h"
+
+#include <algorithm>
 
 #include <QApplication>
 #include <QCheckBox>
@@ -23,6 +26,7 @@
 #include <QRegularExpression>
 #include <QStandardPaths>
 #include <QTemporaryDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QFormLayout>
 #include <QGroupBox>
@@ -80,6 +84,10 @@ QVector<core::TabSpec> Bf6Plugin::tabs()
                [this](QWidget* p) -> core::BrowserTab* { return new core::ModelsTab(*this, { QStringLiteral("vehicle") }, p, QStringLiteral("vehicles")); } });
     t.append({ QStringLiteral("Textures"), QStringLiteral("textures"), false,
                [this](QWidget* p) -> core::BrowserTab* { return new core::TexturesTab(*this, textureKinds(), p); } });
+    // Flat "browse everything" tab over the "file" kind (every EBX / RES / CHUNK resource). A TexturesTab
+    // gives the columnar list (name / type / area / size) + search, both views virtualized.
+    t.append({ QStringLiteral("Files"), QStringLiteral("files"), false,
+               [this](QWidget* p) -> core::BrowserTab* { return new core::TexturesTab(*this, { QStringLiteral("file") }, p); } });
     t.append({ QStringLiteral("Bulk"), QStringLiteral("bulk"), true,
                [this](QWidget* p) -> core::BrowserTab* {
                    return new core::BulkTab(*this, modelKinds(), textureKinds(), p);
@@ -330,6 +338,9 @@ QString Bf6Plugin::runCharExport(const QString& matchSubstr, const QString& outD
         if (n.contains(QLatin1String("_1p_mesh")) || n.contains(QLatin1String("_1parms_mesh"))) continue;
         if (!meshes.contains(n)) meshes << n;   // the index lists duplicates
     }
+    // Add the operator's separate head/face tree for single-face-variant operators (same no-guess rule and
+    // shared rig as the full-row assembleCharacter path); multi-variant operators stay headless.
+    for (const QString& n : m_store.faceTreeMeshes(matchSubstr)) if (!meshes.contains(n)) meshes << n;
     core::Geometry g;
     QVector<core::Material> mats;
     core::Skeleton skel;
@@ -597,15 +608,30 @@ QStringList Bf6Plugin::parseArgs(const QStringList& args)
         else if (args[i] == QLatin1String("--bf6-show-model") && i + 1 < args.size()) { m_showModelSubstr = args[i + 1]; consumed << args[i] << args[i + 1]; ++i; }
         else if (args[i] == QLatin1String("--bf6-list") && i + 1 < args.size()) { m_listSubstr = args[i + 1]; consumed << args[i] << args[i + 1]; ++i; }
         else if (args[i] == QLatin1String("--bf6-dump-res") && i + 1 < args.size()) { m_dumpResSubstr = args[i + 1]; consumed << args[i] << args[i + 1]; ++i; }
+        else if (args[i] == QLatin1String("--bf6-types")) { m_dumpTypes = true; consumed << args[i]; }
+        else if (args[i] == QLatin1String("--bf6-probe-toc") && i + 1 < args.size()) { m_probeToc = args[i + 1]; consumed << args[i] << args[i + 1]; ++i; }
+        else if (args[i] == QLatin1String("--bf6-sample-type") && i + 1 < args.size()) { m_sampleType = args[i + 1]; consumed << args[i] << args[i + 1]; ++i; }
+        else if (args[i] == QLatin1String("--bf6-probe-grep") && i + 1 < args.size()) { m_probeGrep = args[i + 1]; consumed << args[i] << args[i + 1]; ++i; }
+        else if (args[i] == QLatin1String("--bf6-extract-from-toc") && i + 1 < args.size()) { m_extractToc = args[i + 1]; consumed << args[i] << args[i + 1]; ++i; }
+        else if (args[i] == QLatin1String("--bf6-extract-grep") && i + 1 < args.size()) { m_extractGrep = args[i + 1]; consumed << args[i] << args[i + 1]; ++i; }
+        else if (args[i] == QLatin1String("--bf6-extract-max") && i + 1 < args.size()) { m_extractMax = args[i + 1].toInt(); consumed << args[i] << args[i + 1]; ++i; }
         else if (args[i] == QLatin1String("--bf6-ebx-index")) { m_ebxIndex = true; consumed << args[i]; }
         else if (args[i] == QLatin1String("--bf6-chars")) { m_listChars = true; consumed << args[i]; }
         else if (args[i] == QLatin1String("--bf6-weapons")) { m_listWeapons = true; consumed << args[i]; }
         else if (args[i] == QLatin1String("--bf6-vehicles")) { m_listVehicles = true; consumed << args[i]; }
+        else if (args[i] == QLatin1String("--bf6-char-coverage")) { m_charCoverage = true; consumed << args[i]; }
         else if (args[i] == QLatin1String("--bf6-out") && i + 1 < args.size()) { m_exportOut = args[i + 1]; consumed << args[i] << args[i + 1]; ++i; }
         else if (args[i] == QLatin1String("--bf6-loose")) { m_exportLoose = true; consumed << args[i]; }
         else if (args[i] == QLatin1String("--bf6-texcap") && i + 1 < args.size()) { m_exportTexCap = args[i + 1].toInt(); consumed << args[i] << args[i + 1]; ++i; }
         else if (args[i] == QLatin1String("--bf6-blend") && i + 1 < args.size()) { m_exportBlendSubstr = args[i + 1]; consumed << args[i] << args[i + 1]; ++i; }
         else if (args[i] == QLatin1String("--bf6-blender") && i + 1 < args.size()) { m_blenderExe = args[i + 1]; consumed << args[i] << args[i + 1]; ++i; }
+        else if (args[i] == QLatin1String("--bf6-anim-glb") && i + 1 < args.size()) { m_animGlbClip = args[i + 1]; consumed << args[i] << args[i + 1]; ++i; }
+        else if (args[i] == QLatin1String("--bf6-anim-map") && i + 1 < args.size()) { m_animGlbMap = args[i + 1]; consumed << args[i] << args[i + 1]; ++i; }
+        else if (args[i] == QLatin1String("--bf6-anim-qperm") && i + 1 < args.size()) { m_animQPerm = args[i + 1]; consumed << args[i] << args[i + 1]; ++i; }
+        else if (args[i] == QLatin1String("--bf6-anim-qsign") && i + 1 < args.size()) { m_animQSign = args[i + 1]; consumed << args[i] << args[i + 1]; ++i; }
+        else if (args[i] == QLatin1String("--bf6-anim-retarget")) { m_animRetarget = QStringLiteral("1"); consumed << args[i]; }
+        else if (args[i] == QLatin1String("--bf6-anim-mesh") && i + 1 < args.size()) { m_animGlbMesh = args[i + 1]; consumed << args[i] << args[i + 1]; ++i; }
+        else if (args[i] == QLatin1String("--bf6-anim-fps") && i + 1 < args.size()) { m_animGlbFps = args[i + 1].toDouble(); consumed << args[i] << args[i + 1]; ++i; }
     }
     return consumed;
 }
@@ -633,6 +659,89 @@ void Bf6Plugin::applyArgs(core::AppShell& shell)
             core::ExportOptions opt; opt.generator = productName();
             const core::model::ExportResult res = core::model::exportOne(m_store, id, opt, path);
             qInfo("bf6-export-glb: %s -- %s", res.ok ? "OK" : "FAIL", res.ok ? qUtf8Printable(res.summary) : qUtf8Printable(res.error));
+        }
+    }
+    if (!m_animGlbClip.isEmpty()) {
+        // PROVISIONAL animation glb: decode a 4088BF7E clip and write it onto a soldier rig/mesh with a
+        // DOF-ORDER joint binding (animated quaternion DOF i -> joint i). The decode is verified (Bf6Anim),
+        // but the channel->bone map is NOT recovered (it lives in the animation-binding system, MODLOG #18),
+        // so joint assignment is a placeholder — the motion is real, the bone it lands on is not. Demo only.
+        QFile cf(m_animGlbClip);
+        if (!cf.open(QIODevice::ReadOnly)) {
+            qWarning("bf6-anim-glb: cannot open %s", qUtf8Printable(m_animGlbClip));
+        } else {
+            const QByteArray raw = cf.readAll();
+            bf6::AnimClip ac;
+            if (!bf6::decodeAnimFamilyA(reinterpret_cast<const uint8_t*>(raw.constData()), size_t(raw.size()), ac)) {
+                qWarning("bf6-anim-glb: decode failed: %s", ac.error.c_str());
+            } else {
+                const QString meshSub = m_animGlbMesh.isEmpty() ? QStringLiteral("jinx_set_011_mesh") : m_animGlbMesh;
+                const core::AssetId mid = m_store.findMesh(meshSub);
+                core::model::Loaded l;
+                if (mid.isValid()) l = core::model::load(m_store, mid, false, true, false);
+                if (!l.ok || l.skeleton.joints.isEmpty()) {
+                    qWarning("bf6-anim-glb: no rigged mesh matched '%s'", qUtf8Printable(meshSub));
+                } else {
+                    const int nj = l.skeleton.joints.size();
+                    core::Clip clip;
+                    clip.name = QFileInfo(m_animGlbClip).baseName();
+                    clip.fps  = float(m_animGlbFps > 0 ? m_animGlbFps : 30.0);
+                    // RE test: optional DOF->joint map (one joint index per line; -1 skips) + quaternion
+                    // component convention (perm reorders [x,y,z,w], sign flips). No map => provisional
+                    // DOF-order binding, animated quats only (unchanged behaviour).
+                    QVector<int> dofMap;
+                    if (!m_animGlbMap.isEmpty()) {
+                        QFile mf(m_animGlbMap);
+                        if (mf.open(QIODevice::ReadOnly | QIODevice::Text))
+                            while (!mf.atEnd()) { bool ok=false; int v=mf.readLine().trimmed().toInt(&ok); dofMap << (ok?v:-1); }
+                    }
+                    int qperm[4] = {0,1,2,3}; float qsign[4] = {1.f,1.f,1.f,1.f};
+                    if (!m_animQPerm.isEmpty()) { const QStringList p=m_animQPerm.split(','); for (int k=0;k<4&&k<p.size();++k) qperm[k]=p[k].trimmed().toInt(); }
+                    if (!m_animQSign.isEmpty()) { const QStringList p=m_animQSign.split(','); for (int k=0;k<4&&k<p.size();++k) qsign[k]=float(p[k].trimmed().toInt()); }
+                    const bool useMap = !dofMap.isEmpty();
+                    const bool retarget = !m_animRetarget.isEmpty();
+                    auto qmul = [](const core::rm::Quat& a, const core::rm::Quat& b) {
+                        return core::rm::Quat{ a[3]*b[0]+a[0]*b[3]+a[1]*b[2]-a[2]*b[1],
+                                               a[3]*b[1]-a[0]*b[2]+a[1]*b[3]+a[2]*b[0],
+                                               a[3]*b[2]+a[0]*b[1]-a[1]*b[0]+a[2]*b[3],
+                                               a[3]*b[3]-a[0]*b[0]-a[1]*b[1]-a[2]*b[2] }; };
+                    auto qconj = [](const core::rm::Quat& a){ return core::rm::Quat{ -a[0], -a[1], -a[2], a[3] }; };
+                    int tracks = 0;
+                    for (int d = 0; d < int(ac.dofs.size()) && d < ac.numQuats; ++d) {
+                        const bf6::AnimDof& ad = ac.dofs[size_t(d)];
+                        if (ad.keys.empty()) continue;
+                        const int joint = useMap ? (d < dofMap.size() ? dofMap[d] : -1) : d;
+                        if (joint < 0 || joint >= nj) continue;
+                        if (!useMap && ad.subcount == 0) continue;   // provisional: animated quats only
+                        core::Track tr; tr.joint = joint;
+                        const int nk = qMin(ac.numKeys, int(ad.keys.size()));
+                        // convention: reorder/sign the decoded [x,y,z,w].
+                        auto conv = [&](int ki){ const std::array<float,4>& q = ad.keys[size_t(ki)];
+                            return core::rm::Quat{ qsign[0]*q[qperm[0]], qsign[1]*q[qperm[1]], qsign[2]*q[qperm[2]], qsign[3]*q[qperm[3]] }; };
+                        // additive retarget: M = restQ * conj(animRest), animRest = frame 0; q' = M * decoded.
+                        core::rm::Quat M = qmul(l.skeleton.joints[joint].restQ, qconj(conv(0)));
+                        for (int ki = 0; ki < nk; ++ki) {
+                            const int frame = ac.keyTimes.empty() ? ki : int(ac.keyTimes[size_t(ki)]);
+                            tr.qTimes << float(frame) / clip.fps;
+                            tr.q << (retarget ? qmul(M, conv(ki)) : conv(ki));
+                        }
+                        clip.tracks << tr; ++tracks;
+                    }
+                    clip.recomputeDuration();
+                    const QString path = QDir(out).filePath(clip.name + QStringLiteral("_PROVISIONAL.glb"));
+                    core::glb::Scene scene;
+                    scene.geometry = &l.geo; scene.skeleton = &l.skeleton; scene.materials = l.materials;
+                    scene.clips << clip;
+                    core::ExportOptions opt; opt.generator = productName();
+                    core::glb::Result r;
+                    const bool ok = core::glb::write(scene, opt, path, &r);
+                    qInfo("bf6-anim-glb: %s -- %s", ok ? "OK" : "FAIL", ok ? qUtf8Printable(path) : qUtf8Printable(r.error));
+                    qInfo("  clip '%s': keys=%d dofs=%zu quatTracks=%d catchAll=%d cleanQuat=%.2f dur=%.2fs  [PROVISIONAL DOF-ORDER BONE BINDING]",
+                          qUtf8Printable(clip.name), ac.numKeys, ac.dofs.size(), tracks, ac.catchAll,
+                          double(ac.cleanQuatFrac), double(clip.duration));
+                    if (ok) qInfo("  animationsWritten=%d tracksWritten=%d tracksElided=%d", r.animationsWritten, r.tracksWritten, r.tracksElided);
+                }
+            }
         }
     }
     if (!m_sheetSubstr.isEmpty()) {
@@ -705,6 +814,75 @@ void Bf6Plugin::applyArgs(core::AppShell& shell)
             break;   // one is enough for the smoke test
         }
     }
+    if (m_charCoverage) {
+        // Scrub: for every assembled full character, report any cooked region that resolves to NO base
+        // (_cs) texture — i.e. would render untextured — and tally the misses by region name so a
+        // systematic gap (a whole region type keyed wrong) stands out from the one-off special shaders.
+        const int n = m_store.rowCount(QStringLiteral("character"));
+        QMap<QString, QPair<int, int>> regionStat;   // region -> (missing base, total seen)
+        QMap<QString, int> noNormal;                 // region -> count with a base but no normal
+        QMap<QString, QString> example;              // missing region -> "key :: availableBaseRegions"
+        int fulls = 0, fullsWithMiss = 0, loadFails = 0;
+        // "face" slice outcome buckets: the exposed-skin face texture comes from the operator's SEPARATE
+        // /face/ tree and resolves only when the operator ships exactly one variant (r16). Tally why each
+        // face region did / didn't resolve: 0 variants (operator has no face asset), 1 (resolves), >1
+        // (ambiguous — no authored default, fails closed).
+        int faceOne = 0, faceMany = 0, faceNone = 0;
+        QStringList faceManyEg;
+        QStringList faceOneEg;
+        for (int i = 0; i < n; ++i) {
+            const core::AssetRow r = m_store.row(QStringLiteral("character"), i);
+            if (!r.name.endsWith(QLatin1String("_full"))) continue;
+            ++fulls;
+            core::Geometry g; QString err;
+            if (!m_store.loadModel(r.id, g, &err)) { ++loadFails; qWarning("  COV load FAIL  %s : %s", qUtf8Printable(r.inGameName), qUtf8Printable(err)); continue; }
+            const QVector<bf6game::Bf6Store::RegionCoverage> cov = m_store.regionCoverage(r.id, g);
+            QStringList miss;
+            bool faceTallied = false;
+            for (const auto& c : cov) {
+                auto& st = regionStat[c.region]; ++st.second;
+                // Classify the face slice by the operator's face-variant count (once per full row).
+                if (!faceTallied && c.region.compare(QLatin1String("face"), Qt::CaseInsensitive) == 0) {
+                    faceTallied = true;
+                    const QStringList fv = m_store.faceSkinVariants(r.id);
+                    const int nv = fv.size();
+                    if (nv == 0) ++faceNone;
+                    else if (nv == 1) {
+                        ++faceOne;
+                        QString key; m_store.charBaseRegions(r.id, &key);
+                        faceOneEg << QStringLiteral("%1 [%2] -> face_%3").arg(r.inGameName, key, fv.first());
+                    }
+                    else { ++faceMany; if (faceManyEg.size() < 8) faceManyEg << QStringLiteral("%1(%2)").arg(r.inGameName).arg(nv); }
+                }
+                if (!c.base) {
+                    ++st.first; miss << c.region;
+                    if (!example.contains(c.region)) {
+                        QString key; const QStringList av = m_store.charBaseRegions(r.id, &key);
+                        example[c.region] = key + QStringLiteral("  ::  ") + av.join(QLatin1Char(','));
+                    }
+                } else if (!c.normal) ++noNormal[c.region];
+            }
+            if (!miss.isEmpty()) { ++fullsWithMiss; qInfo("  MISS %-30s  %s", qUtf8Printable(r.inGameName), qUtf8Printable(miss.join(QLatin1Char(',')))); }
+        }
+        qInfo("bf6-char-coverage: %d full rows (%d load-fail); %d have >=1 untextured region", fulls, loadFails, fullsWithMiss);
+        qInfo("bf6-char-coverage: per-region BASE miss tally (missing/total), worst first:");
+        QList<QString> keys = regionStat.keys();
+        std::sort(keys.begin(), keys.end(), [&](const QString& a, const QString& b){ return regionStat[a].first > regionStat[b].first; });
+        for (const QString& k : keys) {
+            const auto& st = regionStat[k];
+            if (st.first == 0 && noNormal.value(k) == 0) continue;   // fully covered region — skip
+            qInfo("    %-26s  base-miss %d/%d   base-but-no-normal %d", qUtf8Printable(k), st.first, st.second, noNormal.value(k));
+        }
+        qInfo("bf6-char-coverage: example of each missing region (region -> set key :: the _cs regions that set DOES have):");
+        for (auto it = example.begin(); it != example.end(); ++it)
+            qInfo("    %-26s  %s", qUtf8Printable(it.key()), qUtf8Printable(it.value()));
+        qInfo("bf6-char-coverage: face slice (operator /face/ skin): %d resolved (1 variant), %d fail-closed (>1 variant, no authored default), %d no face asset",
+              faceOne, faceMany, faceNone);
+        if (!faceOneEg.isEmpty())
+            qInfo("    resolved (single variant): %s", qUtf8Printable(faceOneEg.join(QStringLiteral(", "))));
+        if (!faceManyEg.isEmpty())
+            qInfo("    multi-variant (left untextured): %s", qUtf8Printable(faceManyEg.join(QStringLiteral(", "))));
+    }
     if (m_listWeapons) {
         // Weapons funnel summary (Class / Weapon / Skin / View / Part) + a sample of row display names,
         // so the §33 Weapons tab can be verified headlessly (no GL window needed).
@@ -746,6 +924,48 @@ void Bf6Plugin::applyArgs(core::AppShell& shell)
     if (!m_dumpResSubstr.isEmpty()) {
         const int n = m_store.dumpResourcesMatching(m_dumpResSubstr, out, 100000);
         qInfo("bf6-dump-res '%s': %d resource(s) -> %s", qUtf8Printable(m_dumpResSubstr), n, qUtf8Printable(out));
+    }
+    if (m_dumpTypes) {
+        // The resource-type histogram across every loaded superbundle (the "file" kind's Type funnel).
+        // Answers "is format X present and how much" without hunting names — e.g. animation clips
+        // (CompressedClipData / FbAclCompressedClipData / AnimTrackData) which are GUID-named chunks.
+        const QVector<core::TagGroup> g = m_store.tagGroups(QStringLiteral("file"));
+        for (const core::TagGroup& grp : g) {
+            if (grp.id != QLatin1String("type")) continue;
+            qInfo("bf6-types: %d distinct resource type(s):", int(grp.entries.size()));
+            for (const core::TagGroup::Entry& e : grp.entries)
+                qInfo("    %8d  %s", e.count, qUtf8Printable(e.label));
+        }
+    }
+    if (!m_extractToc.isEmpty() && !m_extractGrep.isEmpty()) {
+        const int n = m_store.extractFromToc(m_extractToc, m_extractGrep, out, m_extractMax);
+        qInfo("bf6-extract-from-toc '%s' ~ '%s': %d resource(s) -> %s",
+              qUtf8Printable(m_extractToc), qUtf8Printable(m_extractGrep), n, qUtf8Printable(out));
+    }
+    if (!m_sampleType.isEmpty()) {
+        const QStringList names = m_store.sampleByType(m_sampleType, 25);
+        qInfo("bf6-sample-type '%s': %d sample(s):", qUtf8Printable(m_sampleType), int(names.size()));
+        for (const QString& n : names) qInfo("    %s", qUtf8Printable(n));
+    }
+    if (!m_probeToc.isEmpty()) {
+        int total = 0;
+        QStringList sampleNames, nameMatches;
+        // When --bf6-sample-type is also given, sample that type's names FROM the probed toc; --bf6-probe-grep
+        // lists resource names in the probed toc containing a substring (find an animation/asset tree branch).
+        const QMap<QString, int> h = m_store.probeTocTypes(m_probeToc, &total, m_sampleType, &sampleNames, m_probeGrep, &nameMatches);
+        qInfo("bf6-probe-toc '%s': %d resource(s), %d type(s):", qUtf8Printable(m_probeToc), total, int(h.size()));
+        QList<QPair<int, QString>> rows;
+        for (auto it = h.constBegin(); it != h.constEnd(); ++it) rows << qMakePair(it.value(), it.key());
+        std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b){ return a.first > b.first; });
+        for (const auto& r : rows) qInfo("    %8d  %s", r.first, qUtf8Printable(r.second));
+        if (!sampleNames.isEmpty()) {
+            qInfo("  sample '%s' names:", qUtf8Printable(m_sampleType));
+            for (const QString& n : sampleNames) qInfo("    %s", qUtf8Printable(n));
+        }
+        if (!nameMatches.isEmpty()) {
+            qInfo("  names containing '%s' (%d shown):", qUtf8Printable(m_probeGrep), int(nameMatches.size()));
+            for (const QString& n : nameMatches) qInfo("    %s", qUtf8Printable(n));
+        }
     }
     if (m_ebxIndex) {
         const QString idx = QDir(out).filePath(QStringLiteral("ebx_index.tsv"));

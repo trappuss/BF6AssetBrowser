@@ -90,6 +90,67 @@ CharInfo parseChar(const QString& name)
     return ci;
 }
 
+// A cooked character material slot is NAMED by the artist and drifts from the clean set-texture region:
+// "upperbody1" / "upper" / "arm" / "fine_012_hands" / "gloves" / "ghillie_02". Produce the ordered list of
+// clean texture regions to try for one slot — the slot VERBATIM first (so every name that already resolves
+// is unchanged), then a normalised form, then authored synonyms that name the same surface. First candidate
+// with a "_<cand>_cs" under the set key wins; an unmatched slot stays untextured (glass, patches, generic
+// submaterials have no set texture and are left alone). This also fixes a mis-texture: "arms" was forced to
+// the upperbody map even when the set authored a dedicated "_arms_cs" — now the slot's own map wins first.
+QStringList charRegionCandidates(const QString& region)
+{
+    QStringList cands;
+    cands << region;                                    // verbatim — zero regression for names that match today
+    QString s = region.toLower();
+    static const QRegularExpression rePfx(QStringLiteral("^[a-z]+_\\d+_"));   // strip a "<token>_<digits>_" author prefix ("fine_012_")
+    s.remove(rePfx);
+    static const QRegularExpression reNum(QStringLiteral("_?\\d+$"));          // strip a trailing numeric variant ("_01","2")
+    s.remove(reNum);
+    static const QRegularExpression reLet(QStringLiteral("_[a-z]$"));          // strip a trailing single-letter variant ("_t")
+    s.remove(reLet);
+    if (s.endsWith(QLatin1Char('s'))) s.chop(1);                               // tolerate a plural ("hands"->"hand")
+    if (!s.isEmpty() && s != region) cands << s;
+    // Ghillie-suit foliage: many spellings (ghillie/ghilie/ghille/ghillies_head/leaves/cards). Route the
+    // whole family to the set's foliage maps; card/leaf slots prefer the dedicated card atlas when present.
+    if (s.startsWith(QLatin1String("ghil")) || s == QLatin1String("leave") || s == QLatin1String("leaf")
+        || s == QLatin1String("card")) {
+        if (s.contains(QLatin1String("card")) || s.contains(QLatin1String("leav")) || s.contains(QLatin1String("leaf")))
+            cands << QStringLiteral("ghilliecards") << QStringLiteral("ghillie") << QStringLiteral("ghillie_bespoke") << QStringLiteral("cloth");
+        else
+            cands << QStringLiteral("ghillie") << QStringLiteral("ghilliecards") << QStringLiteral("ghillie_bespoke") << QStringLiteral("cloth");
+        cands.removeDuplicates();
+        return cands;
+    }
+    // Authored skin/garment synonyms -> the clean region a set actually carries (arms prefers its own map,
+    // then the upper-body skin it shares; gloves/fingers are hand skin; helmet/hood are headgear).
+    static const QHash<QString, QStringList> kAlias = {
+        { QStringLiteral("upperbody"), { QStringLiteral("upperbody") } },
+        { QStringLiteral("upper"),     { QStringLiteral("upperbody") } },
+        { QStringLiteral("body"),      { QStringLiteral("upperbody") } },
+        { QStringLiteral("torso"),     { QStringLiteral("upperbody") } },
+        { QStringLiteral("chest"),     { QStringLiteral("upperbody") } },
+        { QStringLiteral("skin"),      { QStringLiteral("upperbody") } },
+        { QStringLiteral("lowerbody"), { QStringLiteral("lowerbody") } },
+        { QStringLiteral("lower"),     { QStringLiteral("lowerbody") } },
+        { QStringLiteral("leg"),       { QStringLiteral("lowerbody") } },
+        { QStringLiteral("waist"),     { QStringLiteral("lowerbody") } },
+        { QStringLiteral("hand"),      { QStringLiteral("hands") } },
+        { QStringLiteral("finger"),    { QStringLiteral("hands") } },
+        { QStringLiteral("glove"),     { QStringLiteral("hands") } },
+        { QStringLiteral("knuckle"),   { QStringLiteral("hands") } },
+        { QStringLiteral("arm"),       { QStringLiteral("arms"), QStringLiteral("upperbody") } },
+        { QStringLiteral("headgear"),  { QStringLiteral("headgear") } },
+        { QStringLiteral("helmet"),    { QStringLiteral("headgear") } },
+        { QStringLiteral("hood"),      { QStringLiteral("headgear") } },
+        { QStringLiteral("hat"),       { QStringLiteral("headgear") } },
+        { QStringLiteral("cloth"),     { QStringLiteral("cloth") } },
+    };
+    const auto it = kAlias.find(s);
+    if (it != kAlias.end()) for (const QString& a : it.value()) cands << a;
+    cands.removeDuplicates();
+    return cands;
+}
+
 // §33 weapon classification from the AUTHORED path (template §3): a MeshSet under
 //   common/hardware/weapons/<class>/<weaponId>/art[/skins/<skinId>]/ob_wep_<class>_<weaponId>_<part>_<1p|3p>_mesh
 // or, for attachments, .../weapons/_attachments/<type>/<id>/art[/skins/<skinId>]/ob_wepatt_<type>_<id>_<part>_*.
@@ -449,8 +510,19 @@ bool Bf6Store::open(const QString& dataDir, QString* error, core::ProgressFn pro
     // r12 = emissive: the "glow" REGION's _cs is the emission colour → glTF emissive (was read as base).
     // r13 = vertex normals NEGATED — the authored normals pointed inward vs our winding (shading read
     // inverted; in Blender it needed a manual Alt+N Reset Vectors), now aligned with the faces.
+    // r14 = hardware textures (weapons/vehicles/gadgets) keyed off the mesh folder. r15 = character slot
+    // folding — artist-named skin/garment slots (upperbody1, gloves, arm, fine_012_*, helmet, ghillie_02…)
+    // now resolve to the clean set region, and "arms" uses its own "_arms_cs" when the set authors one.
+    // r16 = exposed-skin "face" slice (a helmet/mask opening) textured from the operator's SEPARATE /face/
+    // asset (t_<op>_face_<NNN>_cs/_nx) when the operator ships exactly one variant; multi-variant operators
+    // fail closed (no authored binding picks a default face — it is a runtime customization choice).
+    // r17 = head/face ASSEMBLY: single-face-variant operators get their /face/ tree (head skin, eyes+teeth,
+    // eyelashes, single-option hair) merged onto the assembled character on the shared rig; head skin from
+    // _cs/_nx, hair from the _haircards alpha atlas. Multi-variant operators stay headless (no-guess).
+    // r18 = face/head SKIN metalness forced to 0 (dielectric). The FACE _nx packs a broad non-metal channel
+    // in its alpha, so reading it as metalness (as body maps do) made skin render ~79% metallic.
     const QFileInfo fi(charToc);
-    m_fingerprint = QStringLiteral("bf6-r14-%1-%2").arg(fi.size()).arg(fi.lastModified().toSecsSinceEpoch());
+    m_fingerprint = QStringLiteral("bf6-r18-%1-%2").arg(fi.size()).arg(fi.lastModified().toSecsSinceEpoch());
 
     if (progress) progress(QStringLiteral("Indexed %1 resources (%2 meshes, %3 textures, %4 character + %5 weapon + %6 vehicle meshes)")
                                .arg(res.size()).arg(m_model.size()).arg(m_texture.size())
@@ -562,38 +634,38 @@ QByteArray Bf6Store::read(const core::AssetId& id, const QString& /*part*/, QStr
 
 // Bf6Store::loadSkeleton is implemented after loadModel (it shares the Rd reader).
 
-QVector<core::Material> Bf6Store::resolveMaterials(const core::AssetId& id, const core::Geometry& geo, bool decodeImages)
+// ── texture resolution shared by resolveMaterials and the regionCoverage diagnostic ───────────────
+// The lookup context for an id: a character-set key (matched as a name substring), OR — for art under
+// common/hardware/ (weapons, vehicles, gadgets) — the mesh's own folder plus the t_ maps that sit in it.
+void Bf6Store::buildMaterialContext(const core::AssetId& id, QString& key, QString& hwTexDir,
+                                    QVector<QPair<QString, int>>& hwTex) const
 {
-    // One material per cooked region (geo.materialNames, set by loadModel), each resolved to the set's
-    // region textures by the AUTHORED name: …_<region>_cs (base, sRGB), _nx (normal, R,G + rebuilt Z),
-    // and _cm (packed roughness/metalness → glTF ORM). A character set has a texture per region
-    // (upperbody/lowerbody/hands/headgear/…), so a single shared material left every part but one
-    // untextured — this maps each part to its own region textures, with full PBR.
-    QString key;          // character set: "cha0024jinx_set_011" (matched as a name substring)
-    QString hwTexDir;     // weapon/vehicle: the mesh's own folder — its part textures live right beside it
+    key.clear(); hwTexDir.clear(); hwTex.clear();
     if (id.value & kFullBit) {
-        // Assembled full character: all parts share this char+set key, so the per-region loop below
-        // resolves each merged region (upperbody/headgear/glow/…) exactly as the single-part path does.
+        // Assembled full character: all parts share this char+set key, so every merged region
+        // (upperbody/headgear/glow/…) resolves exactly as the single-part path does.
         const int fidx = int(id.value & ~kFullBit);
         if (fidx >= 0 && fidx < m_fullKeys.size()) key = m_fullKeys[fidx];
     } else if (const bf6::Resource* ms = resAt(id)) {
         const QString mn = QString::fromStdString(ms->name);
         if (mn.contains(QLatin1String("/hardware/"))) {
-            // Hardware art (weapons, vehicles, gadgets, …): textures sit in the mesh's own folder as
-            // t_<part>_<cs|nmt|nma|wo>, not under a character-set key. Key off that folder; each cooked
-            // region maps to its part texture there (see the hardware branch of findTex below).
+            // Hardware art: textures sit in the mesh's own folder as t_<part>_<cs|nmt|nma|wo>, not under
+            // a character-set key. Key off that folder; each cooked region maps to its part texture there.
             const int slash = mn.lastIndexOf(QLatin1Char('/'));
             if (slash > 0) hwTexDir = mn.left(slash + 1);
         } else {
             const CharInfo ci = parseChar(mn);
             if (ci.ok && !ci.charId.isEmpty() && !ci.set.isEmpty()) key = ci.charId + QLatin1Char('_') + ci.set;
+            else if (ci.ok && !ci.charId.isEmpty() && mn.contains(QLatin1String("/face/")))
+                // A standalone operator /face/-tree mesh has no set_### segment. Key it by the operator id
+                // alone so the head/hair material routing (faceSkinTexture) can resolve the op's /face/ maps
+                // even when this mesh is resolved outside an assembled row (e.g. the per-mesh export path).
+                key = ci.charId;
         }
     }
-    const bool hardware = !hwTexDir.isEmpty();
-    // Textures that sit directly in the weapon/vehicle mesh's folder (filename, resource index), built
-    // once so the per-region match below is a tiny scan instead of 6×(the 94k-texture list) per model.
-    QVector<QPair<QString, int>> hwTex;
-    if (hardware) {
+    // The t_ maps that sit directly in a hardware mesh's folder (filename, resource index), gathered
+    // once so a per-region match is a tiny scan instead of 6×(the 94k-texture list) per model.
+    if (!hwTexDir.isEmpty()) {
         for (int ti : m_texture) {
             const QString tn = QString::fromStdString(m_toc.resources()[size_t(ti)].name);
             if (!tn.startsWith(hwTexDir)) continue;
@@ -602,77 +674,354 @@ QVector<core::Material> Bf6Store::resolveMaterials(const core::AssetId& id, cons
             hwTex.push_back({ f, ti });
         }
     }
-    // Skin regions with no texture of their own share one (arms are part of the upper-body skin set).
-    auto texRegionFor = [](const QString& r) -> QString {
-        if (r == QLatin1String("arms")) return QStringLiteral("upperbody");
-        return r;
-    };
-    // The set texture named …_<region><suffix> (e.g. "_upperbody_cs"); first match wins.
-    auto findTex = [&](const QString& region, const QStringList& suffixes) -> core::AssetId {
-        if (region.isEmpty()) return {};
-        if (hardware) {
-            // Weapon/vehicle: the texture is t_<part>_<suffix> in the mesh's folder (hwTex). The cooked
-            // region name is the TRAILING token of that part — the whole thing for weapons ("wep_mg_pkm_base"
-            // == t_wep_mg_pkm_base_cs), a short/variant stem for vehicles ("turret"/"chassi" ending
-            // t_veh_tank_cv90_turret_cs / _chassis_cs, "fuselage_01" ending t_veh_airplane_fa18f_fuselage01_cs).
-            // Normalise both sides so author quirks line up — drop an underscore before a trailing number
-            // ("fuselage_01"→"fuselage01") and a plural 's' ("chassis"→"chassi", "interiors"→"interior") —
-            // then match the whole part or its tail token. First suffix in the list wins; regions with no map
-            // (glass, lights, destruction) resolve to nothing and stay untextured.
-            static const QRegularExpression reUsNum(QStringLiteral("_(?=\\d)"));
-            auto norm = [](QString s) { s = s.toLower(); s.remove(reUsNum);
-                                        if (s.endsWith(QLatin1Char('s'))) s.chop(1); return s; };
-            const QString nR = norm(region);
-            // Candidate part tokens, best first: the region itself, then — only for the dominant exterior
-            // and cabin surfaces — the sibling names other vehicles use for the same thing. A vehicle folder
-            // carries just one of each, so trying the whole group can't mis-pick; this bridges "mainbody" /
-            // "body" → exterior/fuselage/chassis and "interior(s)" → cockpit, which no lexical rule relates.
-            // Everything else resolves by its own name, and an unmatched region stays untextured.
-            static const QVector<QStringList> kAlias = {
-                { QStringLiteral("body"), QStringLiteral("mainbody"), QStringLiteral("hull"), QStringLiteral("main"),
-                  QStringLiteral("exterior"), QStringLiteral("fuselage"), QStringLiteral("chassi") },
-                { QStringLiteral("interior"), QStringLiteral("cockpit"), QStringLiteral("inside"),
-                  QStringLiteral("sideseat"), QStringLiteral("cabin") },
-            };
-            QStringList cands; cands << nR;
-            for (const QStringList& grp : kAlias)
-                if (grp.contains(nR)) { for (const QString& a : grp) if (a != nR) cands << a; break; }
-            for (const QString& cand : cands) {
-                const QString usc = QLatin1Char('_') + cand;
-                for (const QString& suf : suffixes)
-                    for (const auto& pr : hwTex) {
-                        const QString& f = pr.first;
-                        if (!f.endsWith(suf)) continue;
-                        QString part = f.mid(2, f.size() - 2 - suf.size());
-                        while (part.endsWith(QLatin1Char('_'))) part.chop(1);
-                        const QString nP = norm(part);
-                        if (nP == cand || nP.endsWith(usc))
-                            return core::AssetId{ kScheme, uint64_t(pr.second) };
-                    }
-            }
-            // Last resort: the region is a plain interior token of the part (gadget region "spraycan" in
-            // t_gad_misc_spraycan_base). hwTex is already scoped to this one item's folder, so a bare
-            // whole-token match can't stray to another item.
+}
+
+// Resolve one cooked region to its texture in the given context. Returns an invalid id when nothing
+// matches (that region stays untextured — glass, lights, destruction and the like have no map).
+core::AssetId Bf6Store::resolveRegionTexture(const QString& key, const QString& hwTexDir,
+                                             const QVector<QPair<QString, int>>& hwTex,
+                                             const QString& region, const QStringList& suffixes) const
+{
+    if (region.isEmpty()) return {};
+    if (!hwTexDir.isEmpty()) {
+        // Weapon/vehicle: the texture is t_<part>_<suffix> in the mesh's folder (hwTex). The cooked
+        // region name is the TRAILING token of that part — the whole thing for weapons ("wep_mg_pkm_base"
+        // == t_wep_mg_pkm_base_cs), a short/variant stem for vehicles ("turret"/"chassi" ending
+        // t_veh_tank_cv90_turret_cs / _chassis_cs, "fuselage_01" ending t_veh_airplane_fa18f_fuselage01_cs).
+        // Normalise both sides so author quirks line up — drop an underscore before a trailing number
+        // ("fuselage_01"→"fuselage01") and a plural 's' ("chassis"→"chassi", "interiors"→"interior") —
+        // then match the whole part or its tail token. First suffix in the list wins; regions with no map
+        // (glass, lights, destruction) resolve to nothing and stay untextured.
+        static const QRegularExpression reUsNum(QStringLiteral("_(?=\\d)"));
+        auto norm = [](QString s) { s = s.toLower(); s.remove(reUsNum);
+                                    if (s.endsWith(QLatin1Char('s'))) s.chop(1); return s; };
+        const QString nR = norm(region);
+        // Candidate part tokens, best first: the region itself, then — only for the dominant exterior
+        // and cabin surfaces — the sibling names other vehicles use for the same thing. A vehicle folder
+        // carries just one of each, so trying the whole group can't mis-pick; this bridges "mainbody" /
+        // "body" → exterior/fuselage/chassis and "interior(s)" → cockpit, which no lexical rule relates.
+        // Everything else resolves by its own name, and an unmatched region stays untextured.
+        static const QVector<QStringList> kAlias = {
+            { QStringLiteral("body"), QStringLiteral("mainbody"), QStringLiteral("hull"), QStringLiteral("main"),
+              QStringLiteral("exterior"), QStringLiteral("fuselage"), QStringLiteral("chassi") },
+            { QStringLiteral("interior"), QStringLiteral("cockpit"), QStringLiteral("inside"),
+              QStringLiteral("sideseat"), QStringLiteral("cabin") },
+        };
+        QStringList cands; cands << nR;
+        for (const QStringList& grp : kAlias)
+            if (grp.contains(nR)) { for (const QString& a : grp) if (a != nR) cands << a; break; }
+        for (const QString& cand : cands) {
+            const QString usc = QLatin1Char('_') + cand;
             for (const QString& suf : suffixes)
                 for (const auto& pr : hwTex) {
                     const QString& f = pr.first;
                     if (!f.endsWith(suf)) continue;
                     QString part = f.mid(2, f.size() - 2 - suf.size());
                     while (part.endsWith(QLatin1Char('_'))) part.chop(1);
-                    if (norm(part).split(QLatin1Char('_')).contains(nR))
+                    const QString nP = norm(part);
+                    if (nP == cand || nP.endsWith(usc))
                         return core::AssetId{ kScheme, uint64_t(pr.second) };
                 }
-            return {};
         }
-        if (key.isEmpty()) return {};
+        // Last resort: the region is a plain interior token of the part (gadget region "spraycan" in
+        // t_gad_misc_spraycan_base). hwTex is already scoped to this one item's folder, so a bare
+        // whole-token match can't stray to another item.
+        for (const QString& suf : suffixes)
+            for (const auto& pr : hwTex) {
+                const QString& f = pr.first;
+                if (!f.endsWith(suf)) continue;
+                QString part = f.mid(2, f.size() - 2 - suf.size());
+                while (part.endsWith(QLatin1Char('_'))) part.chop(1);
+                if (norm(part).split(QLatin1Char('_')).contains(nR))
+                    return core::AssetId{ kScheme, uint64_t(pr.second) };
+            }
+        return {};
+    }
+    if (key.isEmpty()) return {};
+    // Exposed head skin ("face"): some set meshes (a helmet/mask opening) carry an M_Face skin material.
+    // Its texture is NOT under the set key — it is the operator's SEPARATE /face/ asset. Resolve it there
+    // (and only there — the set never binds it), fail-closing when the operator's default face is undetermined.
+    if (region.compare(QLatin1String("face"), Qt::CaseInsensitive) == 0)
+        return faceSkinTexture(key, suffixes, nullptr);
+    // Operator /face/-tree materials merged onto single-variant characters (see faceTreeMeshes). Their maps
+    // live in the operator's own /face/ tree, keyed by its single face-skin variant (faceSkinTexture fails
+    // closed on ambiguity, but faceTreeMeshes only merged these when there is exactly one). Head skin
+    // (head_mat) -> _cs/_nx like any body region; hair and eyelashes -> the _haircards atlas (an alpha-masked
+    // card sheet, base only). Eyes/teeth (eyes_mat/teeth_mat) use shared maps we do not bind yet -> untextured.
+    {
+        const QString r = region.toLower();
+        if (r == QLatin1String("head_mat") || r.contains(QLatin1String("skin")))
+            return faceSkinTexture(key, suffixes, nullptr);
+        if (r.contains(QLatin1String("hair")) || r.contains(QLatin1String("lash"))
+            || r.contains(QLatin1String("eyebrow")) || r.contains(QLatin1String("beard"))
+            || r.contains(QLatin1String("moustache")))
+            return suffixes.contains(QLatin1String("_cs")) ? faceSkinTexture(key, { QStringLiteral("_haircards") }, nullptr)
+                                                           : core::AssetId{};
+    }
+    // Character set: the texture is named …<key>…_<region><suffix>. Try the slot verbatim first, then its
+    // normalised form and authored synonyms (charRegionCandidates) — so author drift ("upperbody1",
+    // "gloves", "fine_012_hands") still resolves and a dedicated "_arms_cs" beats the shared upper-body map.
+    for (const QString& cand : charRegionCandidates(region)) {
         for (const QString& suf : suffixes) {
-            const QString tail = QLatin1Char('_') + region + suf;
+            const QString tail = QLatin1Char('_') + cand + suf;
             for (int ti : m_texture) {
                 const QString tn = QString::fromStdString(m_toc.resources()[size_t(ti)].name);
                 if (tn.contains(key) && tn.endsWith(tail)) return core::AssetId{ kScheme, uint64_t(ti) };
             }
         }
-        return {};
+    }
+    return {};
+}
+
+// The operator's face-skin texture for an exposed "face" slice. The operator char id is `key` up to
+// "_set" (cha0011mute_set_011 -> cha0011mute); its skin lives in a SEPARATE tree, t_<op>_face_<NNN>_<suf>
+// under common/characters/.../<op>/face/face_<NNN>/textures/. Collect the distinct variants NNN that
+// have the requested map; resolve only when exactly one exists (then the default is not a choice — it is
+// the only face the operator ships), and fail closed on several (no authored binding picks a default, so
+// a guess would be invented data). First suffix in the list that is present decides.
+core::AssetId Bf6Store::faceSkinTexture(const QString& key, const QStringList& suffixes, int* variantCountOut) const
+{
+    if (variantCountOut) *variantCountOut = 0;
+    const int sp = key.indexOf(QLatin1String("_set"));
+    const QString op = sp > 0 ? key.left(sp) : key;    // cha0011mute
+    if (op.isEmpty()) return {};
+    const QString faceDir = QLatin1Char('/') + op + QLatin1String("/face/");   // scope to this operator's own face tree
+    for (const QString& suf : suffixes) {
+        // Distinct variant (NNN) -> resource index for t_<op>_face_<NNN><suf> (the index lists duplicates).
+        const QRegularExpression re(QRegularExpression::escape(op) + QLatin1String("_face_(\\d+)")
+                                    + QRegularExpression::escape(suf) + QLatin1String("$"));
+        QHash<int, int> byVariant;
+        for (int ti : m_texture) {
+            const QString tn = QString::fromStdString(m_toc.resources()[size_t(ti)].name);
+            if (!tn.contains(faceDir)) continue;
+            const QRegularExpressionMatch m = re.match(tn);
+            if (m.hasMatch()) byVariant.insert(m.captured(1).toInt(), ti);
+        }
+        if (byVariant.isEmpty()) continue;              // this map absent for the face; try the next suffix
+        if (variantCountOut) *variantCountOut = byVariant.size();
+        if (byVariant.size() == 1) return core::AssetId{ kScheme, uint64_t(byVariant.constBegin().value()) };
+        return {};                                      // >1 variant, no authored default -> fail closed (no guess)
+    }
+    return {};
+}
+
+QStringList Bf6Store::faceSkinVariants(const core::AssetId& id) const
+{
+    QString key, hwTexDir;
+    QVector<QPair<QString, int>> hwTex;
+    buildMaterialContext(id, key, hwTexDir, hwTex);
+    const int sp = key.indexOf(QLatin1String("_set"));
+    const QString op = sp > 0 ? key.left(sp) : key;
+    QStringList out;
+    if (op.isEmpty()) return out;
+    const QString faceDir = QLatin1Char('/') + op + QLatin1String("/face/");
+    const QRegularExpression re(QRegularExpression::escape(op) + QLatin1String("_face_(\\d+)_cs$"));
+    QList<int> nn;
+    for (int ti : m_texture) {
+        const QString tn = QString::fromStdString(m_toc.resources()[size_t(ti)].name);
+        if (!tn.contains(faceDir)) continue;
+        const QRegularExpressionMatch m = re.match(tn);
+        if (m.hasMatch() && !nn.contains(m.captured(1).toInt())) nn << m.captured(1).toInt();
+    }
+    std::sort(nn.begin(), nn.end());
+    for (int v : nn) out << QStringLiteral("%1").arg(v, 3, 10, QLatin1Char('0'));
+    return out;
+}
+
+QStringList Bf6Store::sampleByType(const QString& typeLabel, int max) const
+{
+    QStringList out;
+    const auto& res = m_toc.resources();
+    for (size_t i = 0; i < res.size() && out.size() < max; ++i) {
+        const bf6::Resource& r = res[i];
+        QString label;
+        switch (r.kind) {
+        case bf6::ResKind::Ebx:   label = QStringLiteral("EBX"); break;
+        case bf6::ResKind::Chunk: label = QStringLiteral("Chunk"); break;
+        case bf6::ResKind::Res:   label = r.typeName.empty() ? QStringLiteral("(unknown)") : QString::fromStdString(r.typeName); break;
+        }
+        if (label.compare(typeLabel, Qt::CaseInsensitive) == 0)
+            out << QString::fromStdString(r.name.empty() ? std::string("<chunk/unnamed>") : r.name);
+    }
+    return out;
+}
+
+int Bf6Store::extractFromToc(const QString& relTocPath, const QString& nameSubstr, const QString& outDir, int max) const
+{
+    bf6::Toc t;
+    std::string err;
+    if (!t.loadLayout(m_dir.toStdString(), &err)) return 0;
+    { QFile tf(QStringLiteral(":/bf6/types.txt"));
+      if (tf.open(QIODevice::ReadOnly)) t.loadTypesData(tf.readAll().toStdString()); }
+    const QString toc = QDir(m_dir).filePath(relTocPath);
+    if (!QFile::exists(toc) || !t.loadSuperbundle(toc.toStdString(), &err)) return 0;
+    QDir().mkpath(outDir);
+    const std::string sub = nameSubstr.toStdString();
+    int n = 0;
+    // _manifest.txt lists EVERY match (kind/type/size/name), even past `max`, so a survey can pick what to pull.
+    QFile man(QDir(outDir).filePath(QStringLiteral("_manifest.txt")));
+    const bool haveMan = man.open(QIODevice::WriteOnly | QIODevice::Text);
+    for (const bf6::Resource& r : t.resources()) {
+        if (r.name.find(sub) == std::string::npos) continue;
+        if (haveMan) {
+            const char* k = (r.kind == bf6::ResKind::Ebx) ? "ebx" : (r.kind == bf6::ResKind::Chunk) ? "chunk" : "res";
+            man.write(QStringLiteral("%1\t%2\t%3\t%4\n").arg(QLatin1String(k),
+                      QString::fromStdString(r.typeName.empty() ? std::string("-") : r.typeName))
+                      .arg(qulonglong(r.size)).arg(QString::fromStdString(r.name)).toUtf8());
+        }
+        if (n >= max) continue;
+        std::vector<uint8_t> bytes;
+        if (!t.readResource(r, bytes, &err)) continue;
+        QString fn = QString::fromStdString(r.name);
+        fn.replace(QLatin1Char('/'), QLatin1Char('@'));
+        const QString kindTag = (r.kind == bf6::ResKind::Ebx) ? QStringLiteral(".ebx")
+                              : (r.kind == bf6::ResKind::Chunk) ? QStringLiteral(".chunk")
+                              : QStringLiteral(".") + (r.typeName.empty() ? QStringLiteral("res") : QString::fromStdString(r.typeName));
+        QFile f(QDir(outDir).filePath(fn.left(150) + kindTag));
+        if (f.open(QIODevice::WriteOnly)) { if (!bytes.empty()) f.write(reinterpret_cast<const char*>(bytes.data()), qint64(bytes.size())); f.close(); ++n; }
+    }
+    return n;
+}
+
+QMap<QString, int> Bf6Store::probeTocTypes(const QString& relTocPath, int* total,
+                                           const QString& sampleType, QStringList* sampleNames,
+                                           const QString& nameContains, QStringList* nameMatches) const
+{
+    QMap<QString, int> hist;
+    if (total) *total = 0;
+    bf6::Toc t;
+    const std::string dd = m_dir.toStdString();
+    std::string err;
+    if (!t.loadLayout(dd, &err)) return hist;
+    { QFile tf(QStringLiteral(":/bf6/types.txt"));
+      if (tf.open(QIODevice::ReadOnly)) t.loadTypesData(tf.readAll().toStdString()); }
+    const QString toc = QDir(m_dir).filePath(relTocPath);
+    if (!QFile::exists(toc) || !t.loadSuperbundle(toc.toStdString(), &err)) return hist;
+    for (const bf6::Resource& r : t.resources()) {
+        QString label;
+        switch (r.kind) {
+        case bf6::ResKind::Ebx:   label = QStringLiteral("EBX"); break;
+        case bf6::ResKind::Chunk: label = QStringLiteral("Chunk"); break;
+        case bf6::ResKind::Res:   label = r.typeName.empty() ? QStringLiteral("(unknown)") : QString::fromStdString(r.typeName); break;
+        }
+        ++hist[label];
+        if (sampleNames && !sampleType.isEmpty() && label.compare(sampleType, Qt::CaseInsensitive) == 0 && sampleNames->size() < 40)
+            *sampleNames << QString::fromStdString(r.name.empty() ? std::string("<unnamed>") : r.name);
+        if (nameMatches && !nameContains.isEmpty() && nameMatches->size() < 60 && !r.name.empty()
+            && QString::fromStdString(r.name).contains(nameContains, Qt::CaseInsensitive))
+            *nameMatches << QString::fromStdString(r.name);
+    }
+    if (total) *total = int(t.resources().size());
+    return hist;
+}
+
+QStringList Bf6Store::faceTreeMeshes(const QString& key) const
+{
+    // No-guess gate: only add a head we can skin. The head's skin IS the operator's face-skin variant, so
+    // reuse faceSkinTexture's variant count — exactly one means the face is fully determined; otherwise the
+    // operator stays headless (adding an unskinnable head would be a downgrade, and picking a variant a guess).
+    int nv = 0;
+    faceSkinTexture(key, { QStringLiteral("_cs") }, &nv);
+    if (nv != 1) return {};
+    const int sp = key.indexOf(QLatin1String("_set"));
+    const QString op = sp > 0 ? key.left(sp) : key;
+    if (op.isEmpty()) return {};
+    const QString faceDir = QLatin1Char('/') + op + QLatin1String("/face/");   // this operator's own face tree
+
+    // Highest-detail variant-independent part whose name contains `stem` (prefer highdef over standard; skip 1p).
+    auto pickHighdef = [&](const QString& stem) -> QString {
+        QString hd, sd, any;
+        for (int idx : m_model) {
+            const QString n = QString::fromStdString(m_toc.resources()[size_t(idx)].name);
+            if (!n.contains(faceDir) || !n.endsWith(QLatin1String("_mesh")) || n.contains(QLatin1String("_1p"))) continue;
+            if (!n.contains(stem)) continue;
+            if (n.contains(QLatin1String("_highdef"))) hd = n;
+            else if (n.contains(QLatin1String("_standard"))) sd = n;
+            else any = n;
+        }
+        return !hd.isEmpty() ? hd : (!sd.isEmpty() ? sd : any);
+    };
+
+    QStringList out;
+    const QString base = pickHighdef(op + QLatin1String("_face_base_"));
+    if (base.isEmpty()) return {};               // no head mesh for this operator
+    out << base;
+    if (const QString p = pickHighdef(op + QLatin1String("_face_parts_")); !p.isEmpty()) out << p;  // eyes + teeth
+
+    // Hair (eyebrows/haircut/beard/eyelashes) is EXCLUDED for now: its "_haircards" atlas is a strand
+    // FLOW/direction map (RGB encodes tangent flow, not colour) that the game's dedicated hair shader
+    // combines with an authored hair tint we have not located — rendered as glTF base colour it is wrong
+    // (coloured strands), and inventing a flat hair colour would be a guess. So the assembled head is the
+    // faithful skin only; faithful hair is a follow-up that needs the flow-shader + hair-colour binding.
+    return out;
+}
+
+// Per cooked region, whether its base/normal/_cm texture resolves — the exact lookup resolveMaterials
+// uses, without the decode (fast enough to sweep every character).
+QVector<Bf6Store::RegionCoverage> Bf6Store::regionCoverage(const core::AssetId& id, const core::Geometry& geo) const
+{
+    QString key, hwTexDir;
+    QVector<QPair<QString, int>> hwTex;
+    buildMaterialContext(id, key, hwTexDir, hwTex);
+    const QStringList regions = geo.materialNames.isEmpty() ? QStringList{ QStringLiteral("bf6") } : geo.materialNames;
+    QVector<RegionCoverage> out; out.reserve(regions.size());
+    for (const QString& region : regions) {
+        const QString& tr = region;   // folding to the clean texture region is inside resolveRegionTexture now
+        RegionCoverage c; c.region = region;
+        c.base   = resolveRegionTexture(key, hwTexDir, hwTex, tr, { QStringLiteral("_cs") }).isValid();
+        c.normal = resolveRegionTexture(key, hwTexDir, hwTex, tr, { QStringLiteral("_nx"), QStringLiteral("_na"),
+                                                                     QStringLiteral("_nmt"), QStringLiteral("_nma") }).isValid();
+        c.cm     = resolveRegionTexture(key, hwTexDir, hwTex, tr, { QStringLiteral("_cm") }).isValid();
+        out << c;
+    }
+    return out;
+}
+
+QStringList Bf6Store::charBaseRegions(const core::AssetId& id, QString* keyOut) const
+{
+    QString key, hwTexDir;
+    QVector<QPair<QString, int>> hwTex;
+    buildMaterialContext(id, key, hwTexDir, hwTex);
+    if (keyOut) *keyOut = key;
+    QStringList regs;
+    if (!key.isEmpty()) {
+        for (int ti : m_texture) {
+            const QString tn = QString::fromStdString(m_toc.resources()[size_t(ti)].name);
+            const int kp = tn.indexOf(key);
+            if (kp < 0 || !tn.endsWith(QLatin1String("_cs"))) continue;
+            QString tail = tn.mid(kp + key.size());  // "_upperbody_cs"
+            tail.chop(3);                             // drop "_cs"
+            while (tail.startsWith(QLatin1Char('_'))) tail = tail.mid(1);
+            if (!tail.isEmpty() && !regs.contains(tail)) regs << tail;
+        }
+    } else {
+        for (const auto& pr : hwTex) {
+            if (!pr.first.endsWith(QLatin1String("_cs"))) continue;
+            QString p = pr.first.mid(2); p.chop(3);
+            while (p.endsWith(QLatin1Char('_'))) p.chop(1);
+            if (!p.isEmpty() && !regs.contains(p)) regs << p;
+        }
+    }
+    regs.sort();
+    return regs;
+}
+
+QVector<core::Material> Bf6Store::resolveMaterials(const core::AssetId& id, const core::Geometry& geo, bool decodeImages)
+{
+    // One material per cooked region (geo.materialNames, set by loadModel), each resolved to the set's
+    // region textures by the AUTHORED name: …_<region>_cs (base, sRGB), _nx (normal, R,G + rebuilt Z),
+    // and _cm (packed roughness/metalness → glTF ORM). A character set has a texture per region
+    // (upperbody/lowerbody/hands/headgear/…), so a single shared material left every part but one
+    // untextured — this maps each part to its own region textures, with full PBR.
+    // Character set key ("cha0024jinx_set_011", matched as a name substring) OR a hardware mesh's own
+    // texture folder + the t_ maps in it — derived once, then resolved per region (shared with the
+    // --bf6-char-coverage diagnostic via buildMaterialContext / resolveRegionTexture, one source of truth).
+    QString key, hwTexDir;
+    QVector<QPair<QString, int>> hwTex;
+    buildMaterialContext(id, key, hwTexDir, hwTex);
+    // The set/part texture named …_<region><suffix> (e.g. "_upperbody_cs"); first suffix in the list wins.
+    auto findTex = [&](const QString& region, const QStringList& suffixes) -> core::AssetId {
+        return resolveRegionTexture(key, hwTexDir, hwTex, region, suffixes);
     };
 
     const QStringList regions = geo.materialNames.isEmpty() ? QStringList{ QStringLiteral("bf6") } : geo.materialNames;
@@ -681,11 +1030,25 @@ QVector<core::Material> Bf6Store::resolveMaterials(const core::AssetId& id, cons
         core::Material mat;
         mat.name = region;
         mat.doubleSided = true;
+        // Hair cards (eyebrows/haircut/beard/eyelashes) use a _haircards atlas whose ALPHA is the card
+        // cutout mask, not smoothness — so keep the base alpha, alpha-test it, and skip the _cs-alpha ORM.
+        const QString rl = region.toLower();
+        const bool isHair = rl.contains(QLatin1String("hair")) || rl.contains(QLatin1String("lash"))
+                         || rl.contains(QLatin1String("eyebrow")) || rl.contains(QLatin1String("beard"))
+                         || rl.contains(QLatin1String("moustache"));
+        if (isHair) { mat.alphaMode = core::Material::Mask; mat.alphaCutoff = 0.5f; mat.roughFactor = 0.5f; }
+        // Face/head SKIN (the operator /face/ tree's head_mat and the headgear "face" slice). Skin is a
+        // dielectric — metalness MUST be 0. Unlike body/hardware normal maps (where _nx.alpha is a sparse
+        // metal mask that reads ~0 on skin), the FACE _nx packs a broad non-metal channel in its alpha
+        // (measured mean ~0.79 across the whole map, not sparse), so feeding it to metalness made skin render
+        // ~79% metallic — wrong. Force metalness 0 for skin; roughness (from _cs smoothness) is unaffected.
+        const bool isSkin = rl == QLatin1String("face") || rl == QLatin1String("head_mat")
+                         || rl.contains(QLatin1String("skin"));
         mat.ior = 1.45f;  // Physical dielectric — the reference .blend's BF6 shader authors IOR 1.45 too.
                           // An earlier cut forced 1.0 to tame excess gloss, but that gloss was the roughness
                           // bug (wrong texture; see the ORM below), not the IOR. KHR_materials_ior.
         if (decodeImages) {
-            const QString tr = texRegionFor(region);
+            const QString& tr = region;   // folding to the clean texture region is inside resolveRegionTexture now
             QImage csRgba;   // _cs decoded RGBA: RGB = base colour, ALPHA = authored SMOOTHNESS (the BF6
                              // "CS | Color Smooth" map); kept so the ORM below can read the alpha for roughness.
             if (const core::AssetId c = findTex(tr, { QStringLiteral("_cs") }); c.isValid()) {
@@ -694,7 +1057,7 @@ QVector<core::Material> Bf6Store::resolveMaterials(const core::AssetId& id, cons
                 // authored smoothness (confirmed against a reference .blend's "CS | Color Smooth" input), so
                 // it drives roughness below; we only drop it from the base image. The raw _cs with its alpha
                 // still goes out through the loose-texture export for anyone solving by hand.
-                mat.baseColor.image = csRgba.convertToFormat(QImage::Format_RGB888);
+                mat.baseColor.image = isHair ? csRgba : csRgba.convertToFormat(QImage::Format_RGB888);  // hair keeps its alpha mask
                 mat.baseColor.srgb = true; mat.baseColor.sourcePath = searchBlob(c).section(QLatin1Char(' '), 0, 0);
             }
             // Emissive (r12): BF6 authors glowing parts as a dedicated "glow" REGION with its own
@@ -742,7 +1105,7 @@ QVector<core::Material> Bf6Store::resolveMaterials(const core::AssetId& id, cons
                 csAlphaUsable = (mx - mn) > 4;   // a varying alpha = a real smoothness map
             }
             const QImage sizer = !csRgba.isNull() ? csRgba : (!nxRgba.isNull() ? nxRgba : cmImg);   // ORM size
-            if (!sizer.isNull()) {
+            if (!isHair && !sizer.isNull()) {   // hair: no ORM (its _cs alpha is a card mask, not smoothness)
                 const QSize sz = sizer.size();
                 auto fit = [&](const QImage& im) { return (!im.isNull() && im.size() != sz) ? im.scaled(sz, Qt::IgnoreAspectRatio, Qt::SmoothTransformation) : im; };
                 const QImage csS = fit(csRgba);
@@ -760,7 +1123,7 @@ QVector<core::Material> Bf6Store::resolveMaterials(const core::AssetId& id, cons
                                                                 : 230;             // matte default
                         d[x*4+0] = 255;                           // occlusion — none authored
                         d[x*4+1] = uchar(rough);                  // roughness
-                        d[x*4+2] = nx ? nx[x*4+3] : 0;            // metalness <- _nx.alpha (sparse; 0 on skin/cloth)
+                        d[x*4+2] = (isSkin || !nx) ? 0 : nx[x*4+3];  // metalness <- _nx.alpha; forced 0 for skin (dielectric)
                         d[x*4+3] = 255;
                     }
                 }
@@ -805,6 +1168,10 @@ bool Bf6Store::assembleCharacter(const QString& key, core::Geometry& geo, QStrin
         if (n.contains(QLatin1String("_1p_mesh")) || n.contains(QLatin1String("_1parms_mesh"))) continue;
         if (!meshes.contains(n)) meshes << n;
     }
+    // The operator's head/face tree (head skin, eyes, lashes, single-option hair) is a SEPARATE asset the
+    // set never references, so it is not in `all`. Add it for single-face-variant operators (no-guess);
+    // multi-variant operators return nothing and stay headless. The face meshes share the same soldier rig.
+    for (const QString& n : faceTreeMeshes(key)) if (!meshes.contains(n)) meshes << n;
     for (const QString& n : meshes) {
         const core::AssetId mid = findMesh(n);
         if (!mid.isValid()) continue;
